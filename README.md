@@ -1,4 +1,6 @@
-# PriceTrace · Fitness 공통 OCR Android App
+# PARSE Data Extraction · 파스
+
+> 독립 범용 데이터 추출·검수 앱으로 SOMA 제품 및 PRIC과 연동합니다. 기존 OCR 기술 식별자와 전송 계약은 유지합니다.
 
 촬영·보정·한국어 OCR·원본 페이지 보존은 하나의 공통 파이프라인으로 사용하고, 홈에서 선택한 세션 타입에 따라 후속 작업만 분기하는 독립 Android 앱입니다. `PriceTrace` 탭은 영수증을 검수해 `receipt.v2` JSON을 만들고, `Fitness App` 탭은 상품 라벨의 영양성분을 검수한 뒤 사용자 인증으로 Nutrition DB의 본인 소유 `private` 식품에 직접 저장합니다. OCR·Gemini·상품명 유사도만으로 값을 확정하거나 PriceTrace 상품을 자동 연결하지 않습니다.
 
