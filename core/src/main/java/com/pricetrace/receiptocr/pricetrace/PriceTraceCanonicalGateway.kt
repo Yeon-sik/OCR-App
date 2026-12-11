@@ -19,8 +19,6 @@ import com.pricetrace.receiptscanner.ingestion.OcrStandaloneMenuResolutionReques
 import com.pricetrace.receiptscanner.ingestion.OcrPurchaseMenuResolutionRequest
 import com.pricetrace.receiptscanner.ingestion.OcrPurchaseIdentityResolutionSubmitter
 import com.pricetrace.receiptscanner.ingestion.ProductCandidate
-import com.pricetrace.receiptscanner.ingestion.ProductCandidateBarcode
-import com.pricetrace.receiptscanner.ingestion.ProductCandidateEvidence
 import com.pricetrace.receiptscanner.ingestion.StandalonePriceObservation
 import com.pricetrace.receiptscanner.ingestion.StandalonePriceObservationKind
 import com.pricetrace.receiptscanner.ingestion.PriceTraceV4SubmissionCompatibility
@@ -37,6 +35,7 @@ import com.pricetrace.receiptscanner.ingestion.ProjectionRequest
 import com.pricetrace.receiptscanner.ingestion.ProjectionSubmission
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -66,6 +65,33 @@ class PriceTraceCanonicalGateway(
     private val store: PriceTraceSupabaseStore,
     private val transport: PriceObservationHttpTransport = HttpsPriceObservationHttpTransport(),
 ) {
+    fun isBrandSearchConfigured(): Boolean = store.read().isConnectionConfigured
+    suspend fun searchBrands(query: String): List<PriceTraceBrandMatch> = PriceTraceBrandClient(transport).search(store.read(), query)
+
+    suspend fun setProductBrandResolution(authorityKey: String, draft: ProductBrandResolutionDraft): PriceTraceCanonicalOutcome = readAcceptedResponse { config ->
+        val selected = if (draft.intent == ProductBrandSelectionIntent.CLEAR) null else requireNotNull(draft.brandId)
+        val response = PriceTraceBrandClient(transport).call(config,"set_product_candidate_brand_resolution_v2",buildJsonObject {
+            put("p_client_key",authorityKey); put("p_source_field",draft.sourceField.wire); put("p_observed_value",draft.observedValue.trim())
+            put("p_brand_id",selected?.let(::JsonPrimitive) ?: JsonNull); put("p_user_verified",true)
+        })
+        if (response.statusCode !in 200..299) return@readAcceptedResponse PriceTraceCanonicalOutcome.Failure(classify(response),response.body)
+        val row = json.parseToJsonElement(response.body).jsonObject
+        require(row.keys==setOf("product_client_key","request_fingerprint","source_field","observed_value","brand_id","cleared") &&
+            row["cleared"]?.jsonPrimitive?.booleanOrNull==(selected==null) && row["cleared"]?.jsonPrimitive?.isString==false) { "invalid_brand_resolution_mutation_shape" }
+        require(row["product_client_key"]?.jsonPrimitive?.contentOrNull==authorityKey &&
+            row["source_field"]?.jsonPrimitive?.contentOrNull==draft.sourceField.wire &&
+            row["observed_value"]?.jsonPrimitive?.contentOrNull==draft.observedValue.trim() &&
+            row["brand_id"]?.jsonPrimitive?.contentOrNull==selected &&
+            row["request_fingerprint"]?.jsonPrimitive?.contentOrNull?.matches(Regex("[0-9a-f]{64}"))==true) { "brand_resolution_response_mismatch" }
+        PriceTraceCanonicalOutcome.Success(row)
+    }
+
+    suspend fun readProductBrandResolutions(authorityKey: String, candidate: ProductCandidate): PriceTraceCanonicalOutcome = readAcceptedResponse { config ->
+        val response=PriceTraceBrandClient(transport).call(config,"get_product_candidate_brand_resolutions_v2",buildJsonObject { put("p_client_key",authorityKey) })
+        if(response.statusCode !in 200..299) return@readAcceptedResponse PriceTraceCanonicalOutcome.Failure(classify(response),response.body)
+        PriceTraceCanonicalOutcome.Success(buildJsonObject { put("rows",JsonArray(PriceTraceBrandClient.parseResolutions(response.body,authorityKey,candidate))) })
+    }
+
     /** Reads PT's saved response without reconstructing or submitting legacy receipt facts. */
     suspend fun readAcceptedReceiptResponse(receiptId: String): PriceTraceCanonicalOutcome =
         readAcceptedResponse { config ->
@@ -497,15 +523,16 @@ class PriceTraceCanonicalGateway(
     suspend fun submitProductCandidates(
         idempotencyKey: String,
         candidates: List<ProductCandidate>,
+        acceptedAuthorityKeys: Map<String,String> = emptyMap(),
     ): PriceTraceCanonicalOutcome {
         val initial = store.read()
         if (!initial.isSignedIn) return PriceTraceCanonicalOutcome.Failure(PriceObservationFailureKind.NOT_CONFIGURED)
-        val first = submitProductCandidatesOnce(idempotencyKey, candidates, initial)
+        val first = submitProductCandidatesOnce(idempotencyKey, candidates, initial, acceptedAuthorityKeys)
         if (first !is PriceTraceCanonicalOutcome.Failure || first.kind != PriceObservationFailureKind.AUTHENTICATION) {
             return first
         }
         val refreshed = refresh(initial) ?: return first
-        return submitProductCandidatesOnce(idempotencyKey, candidates, refreshed)
+        return submitProductCandidatesOnce(idempotencyKey, candidates, refreshed, acceptedAuthorityKeys)
     }
 
     /** Explicitly approved official product facts, with independent server-side replay protection. */
@@ -817,6 +844,7 @@ class PriceTraceCanonicalGateway(
         idempotencyKey: String,
         candidates: List<ProductCandidate>,
         config: PriceTraceSupabaseConfig,
+        acceptedAuthorityKeys: Map<String,String>,
     ): PriceTraceCanonicalOutcome = try {
         require(candidates.isNotEmpty()) { "product_candidates_required" }
         val responses = mutableListOf<JsonObject>()
@@ -824,7 +852,8 @@ class PriceTraceCanonicalGateway(
         candidates.forEach { candidate ->
             val candidateKey = StableIds.sha256("$idempotencyKey|candidate=${candidate.clientKey}")
             // PriceTrace scopes this key to the account. A Project client key is local to its document.
-            var submissionKey = "ocr-product-$candidateKey"
+            val revision = PriceTraceCandidatePayload.revision(candidate)
+            var submissionKey = acceptedAuthorityKeys[candidate.clientKey] ?: "ocr-product-$candidateKey"
             var response = submitProductCandidate(candidate, config, candidateKey, submissionKey)
             if (isPreviouslySubmittedProductCandidate(response)) {
                 // The same request may have reached PriceTrace before this app version saved its result.
@@ -838,13 +867,25 @@ class PriceTraceCanonicalGateway(
                     response.body.takeIf(String::isNotBlank),
                 )
             }
-            responses += decodeResponse(response.body)
+            val decoded = decodeResponse(response.body)
+            listOf("clientKey", "productClientKey").forEach { field ->
+                if (field in decoded) {
+                    val echo = decoded[field] as? JsonPrimitive
+                    require(echo?.isString == true && echo.content == submissionKey) { "candidate_authority_echo_mismatch" }
+                }
+            }
+            responses += JsonObject(decoded + mapOf("clientKey" to JsonPrimitive(candidate.clientKey),
+                "productClientKey" to JsonPrimitive(candidate.clientKey),
+                "priceTraceAuthorityClientKey" to JsonPrimitive(submissionKey),
+                "sourceRevisionFingerprint" to JsonPrimitive(revision.sourceRevisionFingerprint)))
             productSubmissionKeys[candidate.clientKey] = JsonPrimitive(submissionKey)
         }
         val products = candidates.zip(responses).mapNotNull { (candidate, response) ->
             response.requiredStringOrNull("catalogProductId", "catalog_product_id")?.let { catalogId ->
                 buildJsonObject {
                     put("clientKey", JsonPrimitive(candidate.clientKey))
+                    put("priceTraceAuthorityClientKey", response.getValue("priceTraceAuthorityClientKey"))
+                    put("sourceRevisionFingerprint", response.getValue("sourceRevisionFingerprint"))
                     put("catalogProductId", JsonPrimitive(catalogId))
                     put("productRevision", response["productRevision"] ?: response["product_revision"] ?: JsonNull)
                 }
@@ -875,7 +916,7 @@ class PriceTraceCanonicalGateway(
     ): PriceObservationHttpResponse {
         val body = buildJsonObject {
             put("p_idempotency_key", JsonPrimitive(idempotencyKey))
-            put("p_candidate", productCandidateJson(candidate, submissionKey))
+            put("p_candidate", PriceTraceCandidatePayload.wire(candidate, submissionKey))
         }.encode()
         return transport.execute(request(config, "POST", "/rest/v1/rpc/submit_product_candidate_v1", body = body))
     }
@@ -1096,93 +1137,11 @@ class PriceTraceCanonicalGateway(
         put("specification", candidate.specification?.let(::JsonPrimitive) ?: JsonNull)
         put("variant", candidate.variant?.let(::JsonPrimitive) ?: JsonNull)
         put("identifiers", JsonArray(candidate.barcodes.map { barcode -> buildJsonObject {
-            put("scheme", JsonPrimitive(priceTraceIdentifierScheme(barcode)))
+            put("scheme", JsonPrimitive(PriceTraceCandidatePayload.priceTraceIdentifierScheme(barcode)))
             put("value", JsonPrimitive(barcode.value.filterNot { it == ' ' || it == '-' }))
         }}))
     }
 
-    private fun productCandidateJson(candidate: ProductCandidate, submissionKey: String): JsonObject = buildJsonObject {
-        put("schema_version", JsonPrimitive("PRICETRACE_PRODUCT_CANDIDATE"))
-        put("contract_version", JsonPrimitive("product-candidate.v1"))
-        put("source_app", JsonPrimitive("pricetrace_ocr_app"))
-        put("client_key", JsonPrimitive(submissionKey))
-        put("sub_brand", candidate.subBrand?.let(::JsonPrimitive) ?: JsonNull)
-        put("source_version", candidate.sourceVersion?.let(::JsonPrimitive) ?: JsonNull)
-        put("candidate_type", JsonPrimitive(candidate.candidateType))
-        put("product_name", JsonPrimitive(candidate.productName))
-        put("brand", candidate.brand?.let(::JsonPrimitive) ?: JsonNull)
-        put("manufacturer", candidate.manufacturer?.let(::JsonPrimitive) ?: JsonNull)
-        put("specification", candidate.specification?.let(::JsonPrimitive) ?: JsonNull)
-        put("content_amount", candidate.contentAmount?.let(::JsonPrimitive) ?: JsonNull)
-        put("content_unit", candidate.contentUnit?.let(::JsonPrimitive) ?: JsonNull)
-        put("package_count", candidate.packageCount?.let(::JsonPrimitive) ?: JsonNull)
-        put("variant", candidate.variant?.let(::JsonPrimitive) ?: JsonNull)
-        put("identifiers", JsonArray(candidateIdentifiers(candidate)))
-        put("evidence", JsonArray(candidate.evidence.mapNotNull { evidence ->
-            val field = priceTraceProductCandidateEvidenceField(evidence)
-            if (field == null) {
-                null
-            } else {
-                val sourceRef = evidence.sourceRef?.takeIf(String::isNotBlank)
-                    ?: evidence.source?.takeIf(String::isNotBlank)
-                    ?: evidence.sourceAttachmentIds.firstOrNull()
-                    ?: error("product candidate evidence source_ref is required")
-                buildJsonObject {
-                    put("source_type", JsonPrimitive(evidence.sourceType))
-                    put("source_ref", JsonPrimitive(sourceRef))
-                    put("field", JsonPrimitive(field))
-                    put("observed_value", evidence.observedValue?.let(::JsonPrimitive) ?: JsonNull)
-                    put("content_hash", evidence.contentHash?.let(::JsonPrimitive) ?: JsonNull)
-                }
-            }
-        }))
-        put("provenance", buildJsonObject {
-            candidate.evidence.firstOrNull()?.sourceAttachmentIds?.firstOrNull()
-                ?.let { put("capture_id", JsonPrimitive(it)) }
-            put("extraction_method", JsonPrimitive("mixed"))
-            put("extractor", JsonPrimitive("ocr-app"))
-            candidate.sourceVersion?.let { put("extractor_version", JsonPrimitive(it)) }
-            candidate.sourceVersion?.let { put("source_revision", JsonPrimitive(it)) }
-        })
-    }
-
-    /** Normalize only the V4 order-history aliases at the PriceTrace boundary. */
-    private fun priceTraceProductCandidateEvidenceField(
-        evidence: ProductCandidateEvidence,
-    ): String? = if (evidence.sourceType != "order_history") {
-        evidence.field
-    } else {
-        when (evidence.field) {
-            "brand_name" -> "brand"
-            "manufacturer_name" -> "manufacturer"
-            "variant_name" -> "variant"
-            "specification_text" -> "specification"
-            "sub_brand_name" -> "sub_brand"
-            "barcodes" -> null
-            else -> evidence.field
-        }
-    }
-
-    private fun candidateIdentifiers(candidate: ProductCandidate): List<JsonObject> {
-        return candidate.barcodes.map { barcode -> buildJsonObject {
-            put("scheme", JsonPrimitive(priceTraceIdentifierScheme(barcode)))
-            put("value", JsonPrimitive(barcode.value))
-        }}
-    }
-
-    /** Convert the Project's barcode observation type to PriceTrace's existing identifier scheme. */
-    private fun priceTraceIdentifierScheme(barcode: ProductCandidateBarcode): String =
-        when (barcode.type.lowercase().replace("-", "").replace("_", "")) {
-            "ean", "ean8", "ean13" -> "ean"
-            "upc", "upca", "upce" -> "upc"
-            "gtin", "gtin8", "gtin12", "gtin13", "gtin14", "barcode" -> "gtin"
-            else -> when (barcode.value.filterNot { it == ' ' || it == '-' }.length) {
-                8, 13 -> "ean"
-                12 -> "upc"
-                14 -> "gtin"
-                else -> error("unsupported product candidate barcode type: ${barcode.type}")
-            }
-        }
 
     private fun decodeResponse(value: String): JsonObject {
         val element = json.parseToJsonElement(value)
@@ -1615,10 +1574,12 @@ class PriceTraceCanonicalProjectionSubmitter(
     ): Map<String, String> {
         val metadata = request.dependencyMetadataJson[IngestionProjection.PRICETRACE_PRODUCT_CANDIDATE]
             ?: return emptyMap()
-        val keys = Json.parseToJsonElement(metadata).jsonObject[PRODUCT_SUBMISSION_KEYS] ?: return emptyMap()
+        val accepted = PriceTraceCandidatePayload.acceptedKeys(metadata, envelope.productCandidates)
+        val keys = Json.parseToJsonElement(metadata).jsonObject[PRODUCT_SUBMISSION_KEYS] ?: return accepted
         val submitted = keys.jsonObject.mapValues { (localKey, value) ->
             val key = value.jsonPrimitive
-            require(key.isString && (key.content == localKey || scopedProductKey.matches(key.content)))
+            require(key.isString && (key.content == localKey || scopedProductKey.matches(key.content) ||
+                accepted[localKey] == key.content))
             key.content
         }
         require(submitted.keys == envelope.productCandidates.map { it.clientKey }.toSet())

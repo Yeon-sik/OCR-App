@@ -101,6 +101,9 @@ fun ReviewWorkspace(
     onOwnerRestaurantSelected: (com.pricetrace.receiptscanner.ingestion.PurchaseNutritionIdentity.OwnerRestaurantSelection) -> Unit = {},
     onPurchaseIdentityCommand: (com.pricetrace.receiptscanner.ingestion.PurchaseIdentityCommand) -> Unit = {},
     onSavedIdentityCommand: (com.pricetrace.receiptscanner.ingestion.SavedIdentityCommand) -> Unit = {},
+    brandSearchConfigured: Boolean = false,
+    searchProductBrands: suspend (String) -> List<com.pricetrace.receiptscanner.ingestion.PriceTraceBrandMatch> = { emptyList() },
+    onProductBrandChanged: (com.pricetrace.receiptscanner.ingestion.ProductBrandResolutionDraft) -> Unit = {},
 ) {
     Surface(
         modifier = Modifier.fillMaxSize().onPreviewKeyEvent { event ->
@@ -229,6 +232,8 @@ fun ReviewWorkspace(
                         onEdit = onEdit,
                     )
                     SavedIdentityConnectionsPanel(state.session, canUseVerifiedSource && revisionReady, onSavedIdentityCommand)
+                    envelope.productCandidates.forEach { product -> ProductBrandResolutionEditor(product,
+                        state.session?.brandResolutionDrafts.orEmpty(),brandSearchConfigured,busy,searchProductBrands,onProductBrandChanged,state.session?.projections?.singleOrNull { it.projection==com.pricetrace.receiptscanner.ingestion.IngestionProjection.PRICETRACE_PRODUCT_CANDIDATE }?.metadataJson) }
                     val ownerMetadata = state.session?.projections?.singleOrNull { it.projection == IngestionProjection.PRICETRACE_PRICE_OBSERVATION }?.metadataJson
                     com.pricetrace.receiptscanner.ingestion.PurchaseIdentityReview.cards(envelope,ownerMetadata).forEach { card ->
                         PurchaseIdentityCard(card,canUseVerifiedSource && card.sourceSaved,onPurchaseIdentityCommand)
