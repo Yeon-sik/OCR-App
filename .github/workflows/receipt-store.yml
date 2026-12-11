@@ -1,0 +1,44 @@
+name: Receipt store migration
+
+on:
+  pull_request:
+    paths:
+      - 'receipt-scanner/**'
+      - 'core/**'
+      - 'gradle/**'
+      - 'gradle.properties'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - '.github/workflows/receipt-store.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  room:
+    name: Android receipt store migration
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Prepare synthetic configuration and emulator access
+        run: |
+          chmod +x gradlew
+          python3 .github/prepare-ci-env.py
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          script: >-
+            ./gradlew :receipt-scanner:connectedDebugAndroidTest
+            -Pandroid.testInstrumentationRunnerArguments.class=com.pricetrace.receiptscanner.storage.ReceiptDatabaseMigrationTest,com.pricetrace.receiptscanner.storage.ProductBrandSidecarRoomTest,com.pricetrace.receiptscanner.storage.MultiCandidateAuthorityRoomTest
