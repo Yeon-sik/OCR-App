@@ -2,6 +2,7 @@ package com.pricetrace.receiptscanner.storage
 import androidx.room.Room
 import androidx.test.platform.app.InstrumentationRegistry
 import com.pricetrace.receiptocr.pricetrace.*
+import com.pricetrace.receiptscanner.domain.StableIds
 import com.pricetrace.receiptscanner.ingestion.*
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
@@ -61,7 +62,7 @@ class MultiCandidateAuthorityRoomTest {
   val submitted = PriceTraceProductCandidateProjectionSubmitter(gateway).submit(ProjectionRequest("i",
       IngestionProjection.PRICETRACE_PRODUCT_CANDIDATE, "source", "after-reopen", envelope=edited,
       previousMetadataJson=saved.metadataJson)) as ProjectionSubmission.Success
-  val expected = listOf(a.clientKey, PriceTraceCandidatePayload.revision(edited.productCandidates[1]).authorityClientKey)
+  val expected = listOf(a.clientKey, "ocr-product-${StableIds.sha256("after-reopen|candidate=${b.clientKey}")}")
   assertEquals(expected, sent.map { it.getValue("p_candidate").jsonObject.getValue("client_key").jsonPrimitive.content })
   restoredStore.save(resumed.copy(projections=resumed.projections.map {
    if (it.projection == IngestionProjection.PRICETRACE_PRODUCT_CANDIDATE)
