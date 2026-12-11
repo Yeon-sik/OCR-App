@@ -65,6 +65,20 @@ class CandidateAuthorityPreservationTest {
         assertThrows(IllegalArgumentException::class.java) { PriceTraceCandidatePayload.acceptedKeys(metadata(row)) }
     }
 
+    @Test fun documentScopedAuthorityRequiresTheSavedSubmissionBinding() {
+        val key = "ocr-product-" + "a".repeat(64)
+        val row = JsonObject(accepted + ("priceTraceAuthorityClientKey" to JsonPrimitive(key)))
+        assertThrows(IllegalArgumentException::class.java) {
+            PriceTraceCandidatePayload.acceptedKeys(metadata(row), listOf(candidate))
+        }
+        val root = Json.parseToJsonElement(metadata(row)).jsonObject
+        val bound = JsonObject(root + ("productSubmissionKeys" to buildJsonObject {
+            put(candidate.clientKey, key)
+        })).toString()
+        val preserved = requireNotNull(PriceTraceCandidatePayload.preserveCurrentCandidateAuthorityMetadata(bound, listOf(candidate)))
+        assertEquals(mapOf(candidate.clientKey to key), PriceTraceCandidatePayload.acceptedKeys(preserved, listOf(candidate)))
+    }
+
     @Test fun currentDerivedAuthorityIsAcceptedButAnAuthorityFromAnotherRevisionIsRejected() {
         val currentKey = PriceTraceCandidatePayload.revision(candidate).authorityClientKey
         val current = JsonObject(accepted + ("priceTraceAuthorityClientKey" to JsonPrimitive(currentKey)))

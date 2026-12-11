@@ -6,7 +6,7 @@ Executed 2026-10-24 KST on `feat/pricetrace-brand-resolution`, starting at `3b5d
 
 The former aggregate reset erased accepted metadata for every Product Candidate. The reset now reconstructs only independently accepted rows matching logical key and exact sourceRevisionFingerprint, with a valid opaque non-UUID authority key. Prior successful legacy metadata must first have been annotated while the saved canonical source was still current. Unknown keys, changed/missing fingerprints, missing accepted identity and malformed authorities are dropped; conflicting duplicate representations are rejected. Remote Brand caches are excluded from authority preservation.
 
-Unchanged A keeps its accepted legacy/current authority; edited B derives the existing deterministic ocrpc-r1 revision. Aggregate workflow status becomes pending. Brand/sub-brand intent remains candidate/field scoped and source edits invalidate only mismatching observed facts.
+Unchanged A keeps its accepted legacy/current authority; edited B derives a deterministic key for the active document submission. The source revision fingerprint still gates recovery of previously approved keys. Aggregate workflow status becomes pending. Brand/sub-brand intent remains candidate/field scoped and source edits invalidate only mismatching observed facts.
 
 Private RPCs consume V2 exclusively. The strict read validates all fourteen fields, allowed relationship/status combinations, matching UUID equality, cardinality, source fields and fingerprint. Same UUID selections are explicit independent actions. Drift/inactive reads retain snapshots and emit semantic review required, non-retryable without correction; network failures remain retryable. A review-required read cannot complete the projection.
 

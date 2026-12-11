@@ -34,14 +34,15 @@ object PriceTraceCandidatePayload {
             val sourceFingerprint = metadataText(row, "sourceRevisionFingerprint") ?: return@forEach
             if (!hasAcceptedIdentity(row)) return@forEach
             val authority = metadataAuthority(row, logical) ?: return@forEach
+            val documentScoped = hasSubmittedKey(root, logical, authority)
             if (current != null) {
                 val candidate = current[logical] ?: return@forEach
                 if (sourceFingerprint != revision(candidate).sourceRevisionFingerprint) return@forEach
-                require(isAcceptedAuthorityForCandidate(candidate, authority, sourceFingerprint)) { "invalid_candidate_authority_key" }
+                require(isAcceptedAuthorityForCandidate(candidate, authority, sourceFingerprint, documentScoped)) { "invalid_candidate_authority_key" }
             } else {
                 // 현재 후보 없이 읽을 때도 metadata 내부의 logical/revision 두 identity만 허용한다.
                 require(sourceFingerprint.matches(Regex("[0-9a-f]{64}")) &&
-                    (authority == logical || authority == "ocrpc-r1-$sourceFingerprint" || documentScopedAuthority.matches(authority))) { "invalid_candidate_authority_key" }
+                    (authority == logical || authority == "ocrpc-r1-$sourceFingerprint" || documentScoped)) { "invalid_candidate_authority_key" }
             }
             require(keys[logical] == null || keys[logical] == authority) { "conflicting_candidate_authority_key" }
             keys[logical] = authority
@@ -60,11 +61,18 @@ object PriceTraceCandidatePayload {
                 val candidate = current[logical] ?: return@filter false
                 val authority = metadataAuthority(row, logical) ?: return@filter false
                 hasAcceptedIdentity(row) && isAcceptedAuthorityForCandidate(candidate, authority,
-                    metadataText(row, "sourceRevisionFingerprint"))
+                    metadataText(row, "sourceRevisionFingerprint"), hasSubmittedKey(root, logical, authority))
             })
         }
         if (arrays.values.all { it.isEmpty() }) return null
+        val submittedKeys = arrays.values.flatten().mapNotNull { element ->
+            val row = element.jsonObject
+            val logical = metadataText(row, "clientKey") ?: return@mapNotNull null
+            val authority = metadataAuthority(row, logical) ?: return@mapNotNull null
+            if (hasSubmittedKey(root, logical, authority)) logical to JsonPrimitive(authority) else null
+        }.toMap()
         val preserved = buildJsonObject {
+            if (submittedKeys.isNotEmpty()) put("productSubmissionKeys", JsonObject(submittedKeys))
             put("schemaVersion", "product-candidate.v1"); put("contract", "PRICETRACE_PRODUCT_CANDIDATE")
             arrays.forEach { (field, rows) -> put(field, rows) }
         }
@@ -73,11 +81,16 @@ object PriceTraceCandidatePayload {
     }
 
     private fun isAcceptedAuthorityForCandidate(candidate: ProductCandidate, authority: String,
-        storedSourceRevisionFingerprint: String?): Boolean {
+        storedSourceRevisionFingerprint: String?, documentScoped: Boolean): Boolean {
         val current = revision(candidate)
         // 승인된 legacy key는 UUID 모양이어도 유지하며, source가 바뀌면 재사용하지 않는다.
         return storedSourceRevisionFingerprint == current.sourceRevisionFingerprint &&
-            (authority == candidate.clientKey || authority == current.authorityClientKey || documentScopedAuthority.matches(authority))
+            (authority == candidate.clientKey || authority == current.authorityClientKey || documentScoped)
+    }
+
+    private fun hasSubmittedKey(root: JsonObject, logical: String, authority: String): Boolean {
+        val keys = root["productSubmissionKeys"] as? JsonObject ?: return false
+        return documentScopedAuthority.matches(authority) && metadataText(keys, logical) == authority
     }
 
     private fun metadataText(row: JsonObject, key: String) =

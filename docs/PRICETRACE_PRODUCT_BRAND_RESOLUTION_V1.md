@@ -16,7 +16,7 @@ PriceTrace owns the canonical Brand graph. OCR stores observed `brand`, `sub_bra
 
 `sourceRevisionFingerprint = SHA256(material)` and `authorityClientKey = "ocrpc-r1-" + sourceRevisionFingerprint`. Arrays retain their source order. The hash never contains the derived authority key. Brand selection sidecars do not participate.
 
-Only the PT gateway emits this authority key as `p_candidate.client_key`. Candidate idempotency is SHA-256 of `projectionIdempotencyKey + "|candidate=" + authorityClientKey`. PT ingest v1 still rejects changing a payload under an existing key. The local hash and PT's server `request_fingerprint` are different hashes with different ownership.
+The active gateway retains the document-scoped `ocr-product-*` submission key. Candidate idempotency remains SHA-256 of `projectionIdempotencyKey + "|candidate=" + candidate.clientKey`. Saved accepted keys are reused for the same source revision, including legacy logical keys and previously accepted `ocrpc-r1-*` keys. PT ingest v1 still rejects changing a payload under an existing key. The local hash and PT's server `request_fingerprint` are different hashes with different ownership.
 
 Successful, current legacy projection metadata retains its already accepted authority key. Changing source facts resets aggregate workflow status, but retains accepted evidence independently for every logical candidate whose exact source revision is unchanged. Only the changed candidate loses its previous authority. New metadata also records the source hash and rejects stale mappings. Echoed keys must be strings equal to the transmitted authority key before metadata is translated back to logical keys.
 
@@ -36,7 +36,7 @@ Editing a raw Brand/sub-brand drops its stale draft in both canonical revision a
 
 ## Submission and recovery
 
-1. Submit the unchanged fact-only ingest-v1 shape using the effective revision authority key.
+1. Submit the unchanged fact-only ingest-v1 shape using the effective document-scoped or previously accepted authority key.
 2. Apply explicit clear commands first, then Brand and sub-brand selections.
 3. Read `get_product_candidate_brand_resolutions_v2` and validate the exact authority key, observed fields, one current server fingerprint and requested selections.
 4. Persist the combined product projection metadata. Brand rows cannot become CatalogProduct identity.
@@ -64,9 +64,9 @@ On Windows, the current Android plugin/JVM tests have path limitations with this
 
 ## Candidate-scoped recovery and V2 semantics
 
-A projection reset keeps only rows with an explicit current logical key, identical `sourceRevisionFingerprint`, accepted candidate/catalog identity, and authority equal to either the current logical key or its exact derived revision key. It rebuilds `responses`/`products` without stale remote Brand rows. Duplicate authority representations must agree. Missing fingerprints are not invented during reset: only restoration of an unchanged, previously uploaded legacy projection may annotate them first.
+A projection reset keeps only rows with an explicit current logical key, identical `sourceRevisionFingerprint`, accepted candidate/catalog identity, and authority equal to the current logical key, its exact derived revision key, or the document-scoped key recorded in the submitted key map. It rebuilds `responses`/`products` without stale remote Brand rows. Duplicate authority representations must agree. Missing fingerprints are not invented during reset: only restoration of an unchanged, previously uploaded legacy projection may annotate them first.
 
-Editing B sets the aggregate projection to PENDING while retaining unchanged A's accepted authority. This applies to legacy logical authorities and `ocrpc-r1-*` authorities. B derives the new revision deterministically; retries and durable session/Room reloads use the same mixed map. Existing source hashing, immutable PT keys and canonical v1-v5 are unchanged.
+Editing B sets the aggregate projection to PENDING while retaining unchanged A's accepted authority. This applies to legacy logical authorities, previously accepted `ocrpc-r1-*` authorities and recorded document-scoped keys. B receives the new document-scoped submission key deterministically; retries and durable session/Room reloads use the same mixed map. Existing source hashing, immutable PT keys and canonical v1-v5 are unchanged.
 
 V2 read retains the eleven V1 fields and appends `pair_relationship`, `pair_relationship_valid`, `requires_review`. The strict parser validates types, field cardinality, UUID equality, revision consistency and relation/review combinations. `single`, `same_brand`, `descendant` are valid; `hierarchy_conflict` is invalid. Review is required exactly when the row's Brand is inactive or the pair is invalid. OCR trusts the server's arbitrary-depth graph evaluation; a direct parent is display context only.
 
@@ -76,7 +76,7 @@ Regression coverage includes mixed legacy/current authority keys in actual stand
 
 ## Final legacy authority compatibility repair
 
-An accepted legacy authority may equal a UUID-shaped, prefixed, numeric-looking or other opaque logical ProductCandidate key. Its validity follows exact candidate/revision identity, not string shape. For candidate C, only `C.clientKey` and `revision(C).authorityClientKey` are allowed. Candidate-aware recovery and preservation also require accepted candidate/catalog identity and an exact current `sourceRevisionFingerprint`; missing or stale proof is not reused. An unrelated third authority is dropped during preservation or rejected during strict recovery. Conflicting logical/revision representations still fail.
+An accepted legacy authority may equal a UUID-shaped, prefixed, numeric-looking or other opaque logical ProductCandidate key. Its validity follows exact candidate/revision identity, not string shape. The allowed keys are the logical key, its exact derived revision key and the document-scoped key recorded for that logical candidate. Candidate-aware recovery and preservation also require accepted candidate/catalog identity and an exact current `sourceRevisionFingerprint`; missing or stale proof is not reused. An unrelated third authority is dropped during preservation or rejected during strict recovery. Conflicting logical/revision representations still fail.
 
 All production metadata recovery paths supply current candidates, including Brand V2 submission. Decoding without candidate context checks internal logical/revision consistency and does not establish current-source proof. Proven unchanged legacy sessions may still receive the existing restoration annotation before recovery. Source, revision, wire and canonical v1-v5 models remain unchanged.
 
