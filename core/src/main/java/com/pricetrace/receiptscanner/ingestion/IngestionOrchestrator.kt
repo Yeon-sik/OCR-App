@@ -1,6 +1,7 @@
 package com.pricetrace.receiptscanner.ingestion
 
 import com.pricetrace.receiptscanner.domain.PlaceResolutionStatus
+import com.pricetrace.receiptocr.pricetrace.PriceTraceCandidatePayload
 import com.pricetrace.receiptscanner.domain.ReceiptV2
 import com.pricetrace.receiptscanner.domain.StableIds
 import com.pricetrace.receiptscanner.export.ReceiptV2Json
@@ -54,6 +55,7 @@ data class ProjectionRequest(
     val recoverCanonicalImport: Boolean = false,
     /** Set by Core only after the receipt artifact matches its durable local approval. */
     val receiptUserVerified: Boolean = false,
+    val brandResolutionDrafts: List<ProductBrandResolutionDraft> = emptyList(),
 )
 
 sealed interface ProjectionSubmission {
@@ -179,6 +181,20 @@ class IngestionOrchestrator(
     private val submitters: Map<IngestionProjection, IngestionProjectionSubmitter>,
     private val now: () -> String = { OffsetDateTime.now().toString() },
 ) {
+    suspend fun setProductBrandResolution(ingestionId: String, envelope: YeonsikOcrEnvelope, draft: ProductBrandResolutionDraft): IngestionSession {
+        val session = requireNotNull(store.get(ingestionId))
+        require(session.canonicalFingerprint == fingerprint(envelope)) { "brand_resolution_source_revision_changed" }
+        require(envelope.productCandidates.any(draft::matches)) { "stale_brand_resolution_draft" }
+        val drafts = currentBrandDrafts(session.brandResolutionDrafts,envelope.productCandidates)
+            .filterNot { it.productClientKey==draft.productClientKey && it.sourceField==draft.sourceField } + draft
+        val updated=session.copy(brandResolutionDrafts=drafts,updatedAt=now(),projections=session.projections.map { state ->
+            if(state.projection==IngestionProjection.PRICETRACE_PRODUCT_CANDIDATE && state.status!=ProjectionStatus.DISABLED)
+                state.copy(status=ProjectionStatus.PENDING,lastError=null,updatedAt=now()) else state
+        })
+        store.save(updated)
+        return updated
+    }
+
     suspend fun start(
         ingestionId: String,
         localDocumentId: String,
@@ -241,6 +257,21 @@ class IngestionOrchestrator(
         restoredSnapshot: Boolean = false,
     ): IngestionSession? {
         var session = store.get(ingestionId) ?: return null
+        if (session.canonicalFingerprint == fingerprint(envelope)) {
+            val annotated = session.projections.map { state ->
+                if (state.projection == IngestionProjection.PRICETRACE_PRODUCT_CANDIDATE &&
+                    state.status == ProjectionStatus.UPLOADED && state.metadataJson != null) {
+                    state.copy(metadataJson = PriceTraceCandidatePayload.annotateCurrentLegacySource(state.metadataJson, envelope.productCandidates))
+                } else state
+            }
+            if (annotated != session.projections) {
+                session = session.copy(projections = annotated)
+                store.save(session)
+            }
+            if (changedProductSourceArtifacts(session, envelope).isNotEmpty()) {
+                session = invalidateVerification(session, envelope, "candidate_source_revision_changed")
+            }
+        }
         val fitness = session.projections.singleOrNull { it.projection == IngestionProjection.FITNESS_NUTRITION }
         val legacyDiningOut = diningOutItems(envelope).isNotEmpty() &&
             (envelope.receipt != null || envelope.priceObservations.isNotEmpty() || envelope.purchaseNutritionLinks.isNotEmpty()) &&
@@ -553,6 +584,7 @@ class IngestionOrchestrator(
         val nowValue = now()
         val previousArtifacts = current.verifiedArtifactFingerprints
         val nextArtifacts = artifactFingerprints(envelope)
+        val changedProductSources = changedProductSourceArtifacts(current, envelope)
         val affectedArtifactKeys = changedArtifactKeys(previousArtifacts, nextArtifacts)
         val enabled = enabledProjections(envelope).toSet()
         val purchaseIdentityAmendment = envelope.schemaVersion == YEONSIK_OCR_V5_SCHEMA && current.projections.any {
@@ -562,12 +594,13 @@ class IngestionOrchestrator(
                 it.acceptedReceiptFactsFingerprint == acceptedReceiptFactsFingerprint(it.projection, envelope)
         }
         val revised = current.copy(
+            brandResolutionDrafts = currentBrandDrafts(current.brandResolutionDrafts, envelope.productCandidates),
             canonicalFingerprint = nextFingerprint,
             revisionSeq = current.revisionSeq + 1,
             reviewStatus = IngestionReviewStatus.NEEDS_REVIEW,
             verifiedCanonicalFingerprint = null,
             verifiedAt = null,
-            verifiedArtifactFingerprints = previousArtifacts.filter { (key, value) -> nextArtifacts[key] == value },
+            verifiedArtifactFingerprints = previousArtifacts.filter { (key, value) -> nextArtifacts[key] == value && key !in changedProductSources },
             updatedAt = nowValue,
             projections = current.projections.map { state ->
                 val shouldEnable = state.projection in enabled
@@ -600,12 +633,13 @@ class IngestionOrchestrator(
                         )
                     else -> {
                         val nextProjectionFingerprint = projectionPayloadFingerprint(state, envelope)
-                        val payloadChanged = state.projectionPayloadFingerprint?.let {
+                        val payloadChanged = (state.projectionPayloadFingerprint?.let {
                             it != nextProjectionFingerprint
                         } ?: (state.idempotencyKey != null &&
-                            projectionIsAffected(state.projection, affectedArtifactKeys))
+                            projectionIsAffected(state.projection, affectedArtifactKeys))) ||
+                            requiredArtifactKeys(state.projection, envelope).any { it in changedProductSources }
                         if (payloadChanged) {
-                            resetForPayloadChange(state, nowValue, nextProjectionFingerprint)
+                            resetForPayloadChange(state, nowValue, nextProjectionFingerprint, envelope)
                         } else {
                             state.copy(
                                 projectionPayloadFingerprint = state.projectionPayloadFingerprint
@@ -941,7 +975,7 @@ class IngestionOrchestrator(
         if (current.projectionPayloadFingerprint != null &&
             current.projectionPayloadFingerprint != payloadFingerprint
         ) {
-            val invalidated = resetForPayloadChange(current, now(), payloadFingerprint).copy(
+            val invalidated = resetForPayloadChange(current, now(), payloadFingerprint, envelope).copy(
                 status = ProjectionStatus.BLOCKED,
                 lastError = "projection_payload_changed",
             )
@@ -979,6 +1013,7 @@ class IngestionOrchestrator(
                         PurchaseNutritionIdentity.sourceAccepted(envelope, it.metadataJson))) }
                 .associate { it.projection to it.metadataJson!! },
             previousMetadataJson = current.metadataJson,
+            brandResolutionDrafts = currentBrandDrafts(session.brandResolutionDrafts,envelope.productCandidates),
             recoverCanonicalImport = projection == IngestionProjection.FITNESS_NUTRITION &&
                 diningOutItems(envelope).isNotEmpty() && current.completionContractVersion == 0 &&
                 (current.metadataJson != null || current.remoteId != null),
@@ -2273,10 +2308,22 @@ class IngestionOrchestrator(
         state: ProjectionState,
         updatedAt: String,
         payloadFingerprint: String,
+        envelope: YeonsikOcrEnvelope,
     ): ProjectionState = resetPending(state, updatedAt).copy(
+        metadataJson = if (state.projection == IngestionProjection.PRICETRACE_PRODUCT_CANDIDATE)
+            PriceTraceCandidatePayload.preserveCurrentCandidateAuthorityMetadata(state.metadataJson, envelope.productCandidates)
+        else null,
         projectionRevisionSeq = state.projectionRevisionSeq.coerceAtLeast(1) + 1,
         projectionPayloadFingerprint = payloadFingerprint,
     )
+
+    private fun changedProductSourceArtifacts(session: IngestionSession, envelope: YeonsikOcrEnvelope): Set<String> {
+        val metadata = session.projections.singleOrNull {
+            it.projection == IngestionProjection.PRICETRACE_PRODUCT_CANDIDATE
+        }?.metadataJson
+        return PriceTraceCandidatePayload.changedSourceKeys(metadata, envelope.productCandidates)
+            .map(IngestionArtifactKeys::productCandidate).toSet()
+    }
 
     private suspend fun invalidateVerification(
         session: IngestionSession,
@@ -2285,9 +2332,11 @@ class IngestionOrchestrator(
     ): IngestionSession {
         val nowValue = now()
         val nextArtifacts = artifactFingerprints(envelope)
-        val preserved = session.verifiedArtifactFingerprints.filter { (key, value) -> nextArtifacts[key] == value }
+        val changedProductSources = changedProductSourceArtifacts(session, envelope)
+        val preserved = session.verifiedArtifactFingerprints.filter { (key, value) -> nextArtifacts[key] == value && key !in changedProductSources }
         val affectedArtifactKeys = changedArtifactKeys(session.verifiedArtifactFingerprints, nextArtifacts)
         val updated = session.copy(
+            brandResolutionDrafts = currentBrandDrafts(session.brandResolutionDrafts,envelope.productCandidates),
             reviewStatus = IngestionReviewStatus.NEEDS_REVIEW,
             verifiedCanonicalFingerprint = null,
             verifiedAt = null,
@@ -2298,12 +2347,13 @@ class IngestionOrchestrator(
                     state.status == ProjectionStatus.DISABLED -> state
                     else -> {
                         val nextProjectionFingerprint = projectionPayloadFingerprint(state, envelope)
-                        val payloadChanged = state.projectionPayloadFingerprint?.let {
+                        val payloadChanged = (state.projectionPayloadFingerprint?.let {
                             it != nextProjectionFingerprint
                         } ?: (state.idempotencyKey != null &&
-                            projectionIsAffected(state.projection, affectedArtifactKeys))
+                            projectionIsAffected(state.projection, affectedArtifactKeys))) ||
+                            requiredArtifactKeys(state.projection, envelope).any { it in changedProductSources }
                         if (payloadChanged) {
-                            resetForPayloadChange(state, nowValue, nextProjectionFingerprint).copy(
+                            resetForPayloadChange(state, nowValue, nextProjectionFingerprint, envelope).copy(
                                 status = ProjectionStatus.BLOCKED,
                                 lastError = reason,
                             )
